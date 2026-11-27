@@ -92,6 +92,8 @@ func (h *SubmissionHandler) GetSubmissionResult(c *gin.Context) {
 		"submission_id": submission.ID,
 		"problem_id":    submission.ProblemID,
 		"status":        submission.Status,
+		"time_cost":     submission.TimeCost,
+		"memory_cost":   submission.MemoryCost,
 		"actual_output": judgeModel.PublicMessage(judgeModel.JudgeStatus(submission.Status)),
 		"code":          submission.Code,
 		"language":      submission.Language,

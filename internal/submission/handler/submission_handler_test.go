@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -48,6 +49,7 @@ func TestSubmissionDetailScopesParameterizedQueryToCurrentUser(t *testing.T) {
 		if args[0] == uint(17) && args[1] == uint(7) {
 			sub := tx.Statement.Dest.(*model.Submission)
 			sub.ID, sub.UserID, sub.Status = 17, 7, "WA"
+			sub.TimeCost, sub.MemoryCost = 12, 2048
 			sub.ActualOutput = "legacy hidden output marker"
 			return
 		}
@@ -86,9 +88,23 @@ func TestSubmissionDetailScopesParameterizedQueryToCurrentUser(t *testing.T) {
 			if test.status == http.StatusBadRequest && queries != before {
 				t.Fatal("invalid ID reached the database query")
 			}
-			if test.status == http.StatusOK && (strings.Contains(result.Body.String(), "legacy hidden output marker") ||
-				!strings.Contains(result.Body.String(), "输出与预期不符")) {
-				t.Fatalf("expected a fixed verdict message, got %s", result.Body.String())
+			if test.status == http.StatusOK {
+				if strings.Contains(result.Body.String(), "legacy hidden output marker") ||
+					!strings.Contains(result.Body.String(), "输出与预期不符") {
+					t.Fatalf("expected a fixed verdict message, got %s", result.Body.String())
+				}
+				var body struct {
+					Data struct {
+						TimeCost   int `json:"time_cost"`
+						MemoryCost int `json:"memory_cost"`
+					} `json:"data"`
+				}
+				if err := json.Unmarshal(result.Body.Bytes(), &body); err != nil {
+					t.Fatal(err)
+				}
+				if body.Data.TimeCost != 12 || body.Data.MemoryCost != 2048 {
+					t.Fatalf("expected stored time and memory costs, got %+v", body.Data)
+				}
 			}
 		})
 	}

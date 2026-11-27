@@ -2,10 +2,13 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"time"
+
+	"gorm.io/gorm"
 
 	"gojo/internal/judge/dto"
 	"gojo/internal/judge/model"
@@ -16,16 +19,32 @@ import (
 	"gojo/pkg/compare"
 )
 
+type sandboxOperations struct {
+	compile func(context.Context, string, string, uint) (bool, string, error)
+	start   func(context.Context, string, int64, uint) (string, error)
+	execute func(context.Context, string, string, int, int, int) model.JudgeResult
+	remove  func(context.Context, string)
+}
+
 type JudgeService struct {
-	repo repository.JudgeRepository
+	repo    repository.JudgeRepository
+	sandbox sandboxOperations
 }
 
 func NewJudgeService(r repository.JudgeRepository) *JudgeService {
-	return &JudgeService{repo: r}
+	return &JudgeService{
+		repo: r,
+		sandbox: sandboxOperations{
+			compile: sandbox.CompileCode,
+			start:   sandbox.StartPersistentSandbox,
+			execute: sandbox.ExecTestCase,
+			remove:  sandbox.RemoveSandbox,
+		},
+	}
 }
 
-// Process returns an error only when the task was not safely persisted. The
-// queue worker retries those errors and acknowledges successful completion.
+// Process returns an error when an infrastructure failure prevents a verdict
+// from being determined or persisted. The queue worker retries those errors.
 func (s *JudgeService) Process(ctx context.Context, task dto.JudgeTask) error {
 	pending, err := s.repo.IsSubmissionPending(ctx, task.SubmissionID)
 	if err != nil {
@@ -36,39 +55,43 @@ func (s *JudgeService) Process(ctx context.Context, task dto.JudgeTask) error {
 	}
 
 	problem, err := s.repo.GetProblemWithCases(ctx, task.ProblemID)
-	if err != nil || len(problem.TestCases) == 0 {
-		log.Printf("judge submission_id=%d: problem or test cases unavailable", task.SubmissionID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		log.Printf("judge submission_id=%d: problem_id=%d not found", task.SubmissionID, task.ProblemID)
+		return s.complete(ctx, task, model.StatusSystemError, 0, 0)
+	}
+	if err != nil {
+		return fmt.Errorf("load problem and test cases: %w", err)
+	}
+	if len(problem.TestCases) == 0 {
+		log.Printf("judge submission_id=%d: problem_id=%d has no test cases", task.SubmissionID, task.ProblemID)
+		return s.complete(ctx, task, model.StatusSystemError, 0, 0)
+	}
+	if !problemlimits.ValidTimeMS(problem.TimeLimit) || !problemlimits.ValidMemoryMB(problem.MemoryLimit) {
+		log.Printf("judge submission_id=%d: invalid problem resource limits", task.SubmissionID)
 		return s.complete(ctx, task, model.StatusSystemError, 0, 0)
 	}
 
 	workDir, err := os.MkdirTemp("", "judge_*")
 	if err != nil {
-		log.Printf("judge submission_id=%d: create work directory failed", task.SubmissionID)
-		return s.complete(ctx, task, model.StatusSystemError, 0, 0)
+		return fmt.Errorf("create judge work directory: %w", err)
 	}
 	defer os.RemoveAll(workDir)
 
-	compiled, _, err := sandbox.CompileCode(ctx, task.Code, workDir, task.SubmissionID)
+	compiled, _, err := s.sandbox.compile(ctx, task.Code, workDir, task.SubmissionID)
 	if err != nil {
-		log.Printf("judge submission_id=%d: compiler infrastructure failed", task.SubmissionID)
-		return s.complete(ctx, task, model.StatusSystemError, 0, 0)
+		return fmt.Errorf("compile judge task: %w", err)
 	}
 	if !compiled {
 		return s.complete(ctx, task, model.StatusCompileError, 0, 0)
 	}
 
-	if !problemlimits.ValidTimeMS(problem.TimeLimit) || !problemlimits.ValidMemoryMB(problem.MemoryLimit) {
-		log.Printf("judge submission_id=%d: invalid problem resource limits", task.SubmissionID)
-		return s.complete(ctx, task, model.StatusSystemError, 0, 0)
-	}
 	memoryLimitMB := problem.MemoryLimit
 
-	containerID, err := sandbox.StartPersistentSandbox(ctx, workDir, int64(memoryLimitMB), task.SubmissionID)
+	containerID, err := s.sandbox.start(ctx, workDir, int64(memoryLimitMB), task.SubmissionID)
 	if err != nil {
-		log.Printf("judge submission_id=%d: start sandbox failed", task.SubmissionID)
-		return s.complete(ctx, task, model.StatusSystemError, 0, 0)
+		return fmt.Errorf("start judge sandbox: %w", err)
 	}
-	defer sandbox.RemoveSandbox(ctx, containerID)
+	defer s.sandbox.remove(ctx, containerID)
 
 	cpuLimitMS := problem.TimeLimit
 	wallLimitMS := cpuLimitMS * 2
@@ -80,9 +103,12 @@ func (s *JudgeService) Process(ctx context.Context, task dto.JudgeTask) error {
 	for _, tc := range problem.TestCases {
 		execDeadline := time.Duration(wallLimitMS+1000) * time.Millisecond
 		execCtx, cancel := context.WithTimeout(ctx, execDeadline)
-		result := sandbox.ExecTestCase(execCtx, containerID, tc.Input, cpuLimitMS, wallLimitMS, memoryLimitMB)
+		result := s.sandbox.execute(execCtx, containerID, tc.Input, cpuLimitMS, wallLimitMS, memoryLimitMB)
 		cancel()
 
+		if result.Error != nil {
+			return fmt.Errorf("execute judge test case: %w", result.Error)
+		}
 		if result.TimeCost > maxTimeCost {
 			maxTimeCost = result.TimeCost
 		}
@@ -90,11 +116,6 @@ func (s *JudgeService) Process(ctx context.Context, task dto.JudgeTask) error {
 			maxMemoryCost = result.MemoryCost
 		}
 
-		if result.Error != nil {
-			log.Printf("judge submission_id=%d: runner infrastructure failed", task.SubmissionID)
-			finalStatus = model.StatusSystemError
-			break
-		}
 		if result.Status != model.StatusAccepted {
 			finalStatus = result.Status
 			break

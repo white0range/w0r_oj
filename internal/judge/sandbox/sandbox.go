@@ -298,12 +298,7 @@ func ExecTestCase(ctx context.Context, containerID string, input string, cpuLimi
 	if err := json.Unmarshal(bytes.TrimSpace(stdoutBuf.Bytes()), &runnerResult); err != nil {
 		return model.JudgeResult{
 			Status: model.StatusSystemError,
-			Error: fmt.Errorf(
-				"decode judge runner result failed: %w, stdout=%q stderr=%q",
-				err,
-				stdoutBuf.String(),
-				stderrBuf.String(),
-			),
+			Error:  fmt.Errorf("decode judge runner result failed: %w", err),
 		}
 	}
 
